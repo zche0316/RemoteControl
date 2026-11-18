@@ -228,6 +228,22 @@ def window_hit_at(x: float, y: float) -> int:
         return 0
 
 
+def describe_window(window_id: int) -> str:
+    """Diagnostic label for a WindowServer ID (owner, title, layer)."""
+    if not window_id:
+        return "unknown(0)"
+    try:
+        from Quartz import kCGWindowListOptionIncludingWindow
+        items = CGWindowListCopyWindowInfo(kCGWindowListOptionIncludingWindow, int(window_id)) or []
+        info = next((i for i in items if int(i.get("kCGWindowNumber") or 0) == int(window_id)), None)
+        if info is None:
+            return f"id={window_id}"
+        return (f"id={window_id} owner={info.get('kCGWindowOwnerName') or ''!r} "
+                f"name={info.get('kCGWindowName') or ''!r} layer={int(info.get('kCGWindowLayer', 0))}")
+    except Exception:
+        return f"id={window_id}"
+
+
 def require_window_hit(window_id: int, x: float, y: float) -> None:
     if window_hit_at(x, y) != window_id:
         raise WindowHitMismatch(window_id)

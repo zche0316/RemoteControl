@@ -8,6 +8,7 @@ import json
 import logging
 import sys
 import threading
+import time
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
@@ -16,7 +17,7 @@ from websockets.exceptions import ConnectionClosed
 
 from agent.macos import keyboard, mouse
 from agent.macos.shared_window import WindowPresentation
-from agent import connection_status
+from agent import connection_status, perf
 from agent.protocol import (
     KeyDown,
     KeyReleaseAll,
@@ -95,6 +96,8 @@ class MovePump:
 
     def set_target(self, x: float, y: float, window_id: int | None = None) -> None:
         with self._lock:
+            if self._target is not None:
+                perf.count("pump.coalesced")
             self._target = (float(x), float(y))
             self._window_id = window_id
 
@@ -142,6 +145,7 @@ class MovePump:
                 self._target = None
             if target is None:
                 continue
+            inject_start = time.perf_counter()
             try:
                 if window_id is not None and held is None:
                     # A free cursor can enter the window from anywhere; only
@@ -154,6 +158,7 @@ class MovePump:
                         drag_button=held, window_id=window_id,
                     )
             except mouse.WindowHitMismatch:
+                perf.count("pump.hit_mismatch" + (".drag" if held else ""))
                 self.release_held()
                 handler = self._blocked_handler
                 if handler is not None:
@@ -163,9 +168,49 @@ class MovePump:
                         logger.exception("failed to publish move pause")
             except Exception:
                 logger.exception("move pump failed")
+            finally:
+                perf.record("pump.inject" + (".drag" if held else ""),
+                            (time.perf_counter() - inject_start) * 1000)
 
 
 _move_pump = MovePump()
+
+
+_diag_last: dict[str, float] = {}
+
+
+def _diag_allowed(key: str, period: float = 1.0) -> bool:
+    now = time.monotonic()
+    if now - _diag_last.get(key, 0.0) < period:
+        return False
+    _diag_last[key] = now
+    return True
+
+
+def _log_blocked_hit(window_id: int | None, bounds: dict | None, point: tuple[float, float],
+                     reason: str = "window_obscured", msg_type: str | None = "mouse.move") -> None:
+    """Rate-limited: which window actually sits on top of the requested point."""
+    if not window_id or not _diag_allowed(f"blocked.{msg_type}.{reason}"):
+        return
+    hit = None
+    if bounds is not None:
+        x, y = mouse.window_relative_point(bounds, *point)
+        hit = mouse.describe_window(mouse.window_hit_at(x, y))
+    logger.info("input blocked type=%s reason=%s point=(%.3f,%.3f) target=%s hit=%s",
+                msg_type, reason, point[0], point[1], mouse.describe_window(window_id), hit)
+
+
+def _log_rejected(msg_type: str | None, message: str) -> None:
+    if _diag_allowed(f"rejected.{msg_type}.{message}"):
+        logger.info("input rejected type=%s: %s", msg_type, message)
+
+
+def _receive_backlog(websocket: Any) -> int | None:
+    """Frames already received but not yet read: >0 means input is queuing up."""
+    try:
+        return len(websocket.recv_messages.frames)
+    except Exception:
+        return None
 
 
 def screen_info_response() -> dict[str, Any]:
@@ -278,6 +323,26 @@ async def handle_client(websocket: ServerConnection) -> None:
     bound_surface = None
     legacy_input_owned = False
     capture_lease = None
+    reported = {"state": None, "since": time.monotonic()}
+
+    def note_reported(msg_type: str | None, response: dict[str, Any]) -> None:
+        """Log every change of the control state the webpage sees.
+
+        The controller page drops all input (and any half-finished click)
+        while this state is not ready, so short flickers matter.
+        """
+        if "controlAllowed" in response:
+            state = "ready" if response.get("controlAllowed") else str(response.get("pauseReason") or "not_allowed")
+        elif response.get("pauseReason"):
+            state = str(response["pauseReason"])
+        else:
+            return
+        perf.count(f"reply.{msg_type}.{state}")
+        if state != reported["state"]:
+            now = time.monotonic()
+            logger.info("control state %s -> %s via %s (previous lasted %.0fms)",
+                        reported["state"], state, msg_type, (now - reported["since"]) * 1000)
+            reported.update(state=state, since=now)
 
     def owns_input():
         return presentation.owns_control if foreground_control else legacy_input_owned
@@ -307,178 +372,204 @@ async def handle_client(websocket: ServerConnection) -> None:
                 return
             reason = await presentation.recover(reason)
         connection_status.update(websocket, state=_control_status(reason))
-        await websocket.send(json.dumps(_pause_response(reason, "mouse.move")))
+        response = _pause_response(reason, "mouse.move")
+        note_reported("mouse.move", response)
+        await websocket.send(json.dumps(response))
 
     try:
         await websocket.send(json.dumps(screen_info_response()))
         async for raw in websocket:
+            handle_start = time.perf_counter()
+            data = None
             try:
-                data = json.loads(raw)
-            except json.JSONDecodeError:
-                await websocket.send(json.dumps(error_response("invalid JSON")))
-                continue
+                backlog = _receive_backlog(websocket)
+                if backlog is not None:
+                    perf.gauge_max("ws.control.backlog_frames", backlog)
+                try:
+                    data = json.loads(raw)
+                except json.JSONDecodeError:
+                    await websocket.send(json.dumps(error_response("invalid JSON")))
+                    continue
 
-            try:
-                msg_type = data.get("type") if isinstance(data, dict) else None
-                if msg_type == "session.identify":
-                    connection_status.update(websocket, meeting=data.get("meeting"),
-                                             browser=data.get("browser"), tab=data.get("tab"))
-                    await websocket.send(json.dumps(ok_response("session.identify")))
-                    continue
-                if msg_type in {"surface.activate", "surface.pause"}:
-                    if capture_lease is not None and (capture_lease.closed or capture_lease.ended):
-                        raise WindowControlPaused("capture_unavailable")
-                    if not foreground_control or not bound_surface or data.get("surfaceId") != bound_surface["id"]:
-                        raise ProtocolError("captured window is not bound to this connection")
-                    pause_own_input()
-                    reason = (await presentation.activate(bound_surface["id"]) if msg_type == "surface.activate"
-                              else await presentation.pause())
-                    current = mouse.match_captured_surface("window", 0, 0, bound_surface["id"])
-                    response = ok_response(msg_type, **(current or bound_surface), guardedInput=True,
-                        foregroundControl=True, controlAllowed=reason == "ready",
-                        pauseReason=None if reason == "ready" else reason)
-                    if reason == "ready":
-                        matched_surface = current or bound_surface
-                    connection_status.update(websocket, state=_control_status(reason))
-                    await websocket.send(json.dumps(response))
-                    continue
-                if msg_type in {"mouse.move", "mouse.down", "mouse.up", "mouse.click", "mouse.scroll", "key.down", "key.up"}:
-                    if capture_lease is not None and (capture_lease.closed or capture_lease.ended):
-                        raise WindowControlPaused("capture_unavailable")
-                    parse_message(data)  # Validate the complete request before native focus changes.
-                    if foreground_control:
-                        reason = await presentation.refresh()
-                        if reason != "ready":
-                            raise WindowControlPaused(reason)
-                    if not matched_surface or data.get("surfaceId") != matched_surface["id"]:
-                        raise ProtocolError("captured surface is not matched")
-                    if matched_surface["kind"] == "window":
-                        requested_point = last_window_point
-                        if msg_type.startswith("mouse."):
-                            check_keyboard_focus = False
-                            nx, ny = data.get("nx"), data.get("ny")
-                            if (isinstance(nx, bool) or isinstance(ny, bool)
-                                    or not isinstance(nx, (int, float)) or not isinstance(ny, (int, float))
-                                    or not (0 <= nx <= 1 and 0 <= ny <= 1)):
-                                raise ProtocolError("missing window-relative position")
-                            requested_point = (float(nx), float(ny))
-                        # Validate the latest requested point immediately before
-                        # injection. Foreground maintenance never replaces this
-                        # check, even when periodic matching says ready.
-                        last_window_point = requested_point
-                        if foreground_control and msg_type in {"mouse.click", "mouse.down", "mouse.scroll", "key.down", "key.up"}:
-                            await presentation.focus_for_input()
-                        # Raising may change window geometry. Resolve the actual
-                        # destination only after activation, then check again
-                        # inside mouse injection. Never use stale absolute x/y.
-                        reason, bounds = mouse.window_control_state(matched_surface["id"], *requested_point)
-                        if foreground_control and msg_type == "mouse.move" and reason == "window_obscured":
-                            pause_own_input()
-                            await websocket.send(json.dumps(ok_response("mouse.move", dropped=True)))
-                            continue
-                        if reason != "ready" or bounds is None:
-                            raise WindowControlPaused(reason)
-                        if msg_type.startswith("key."):
-                            check_keyboard_focus = True
-                            reason = mouse.window_keyboard_focus_state(matched_surface["id"], *last_window_point)
+                try:
+                    msg_type = data.get("type") if isinstance(data, dict) else None
+                    if msg_type == "session.identify":
+                        connection_status.update(websocket, meeting=data.get("meeting"),
+                                                 browser=data.get("browser"), tab=data.get("tab"))
+                        await websocket.send(json.dumps(ok_response("session.identify")))
+                        continue
+                    if msg_type in {"surface.activate", "surface.pause"}:
+                        if capture_lease is not None and (capture_lease.closed or capture_lease.ended):
+                            raise WindowControlPaused("capture_unavailable")
+                        if not foreground_control or not bound_surface or data.get("surfaceId") != bound_surface["id"]:
+                            raise ProtocolError("captured window is not bound to this connection")
+                        pause_own_input()
+                        reason = (await presentation.activate(bound_surface["id"]) if msg_type == "surface.activate"
+                                  else await presentation.pause())
+                        current = mouse.match_captured_surface("window", 0, 0, bound_surface["id"])
+                        response = ok_response(msg_type, **(current or bound_surface), guardedInput=True,
+                            foregroundControl=True, controlAllowed=reason == "ready",
+                            pauseReason=None if reason == "ready" else reason)
+                        if reason == "ready":
+                            matched_surface = current or bound_surface
+                        connection_status.update(websocket, state=_control_status(reason))
+                        note_reported(msg_type, response)
+                        await websocket.send(json.dumps(response))
+                        continue
+                    if msg_type in {"mouse.move", "mouse.down", "mouse.up", "mouse.click", "mouse.scroll", "key.down", "key.up"}:
+                        if capture_lease is not None and (capture_lease.closed or capture_lease.ended):
+                            raise WindowControlPaused("capture_unavailable")
+                        parse_message(data)  # Validate the complete request before native focus changes.
+                        if foreground_control:
+                            with perf.timed("input.presentation_refresh"):
+                                reason = await presentation.refresh()
                             if reason != "ready":
                                 raise WindowControlPaused(reason)
-                        if msg_type.startswith("mouse."):
-                            data["x"], data["y"] = mouse.window_relative_point(bounds, float(nx), float(ny))
-                    if not foreground_control:
-                        legacy_input_owned = True
-                    _move_pump.set_blocked_handler(publish_move_pause)
-                command = parse_message(data)
-                if isinstance(command, SurfaceMatch) and (data.get("captureId") is not None or capture_lease is not None):
-                    from agent.macos.capture import resolve_capture
-                    lease = resolve_capture(data.get("captureId"))
-                    if lease is None or (capture_lease is not None and lease is not capture_lease):
-                        raise WindowControlPaused("capture_unavailable")
-                    if command.surface != "window" or command.id not in (None, lease.window_id):
-                        raise ProtocolError("control must target the captured window")
-                    capture_lease = lease
-                    lease.stop_callbacks.add(capture_stopped)
-                    command = SurfaceMatch(surface="window", width=command.width, height=command.height, id=lease.window_id)
-                if isinstance(command, KeyReleaseAll) and not owns_input():
-                    await websocket.send(json.dumps(ok_response("key.releaseAll")))
-                    continue
-                if isinstance(command, SurfaceMatch) and foreground_control and bound_surface:
-                    if command.surface != "window" or command.id not in (None, bound_surface["id"]):
-                        raise ProtocolError("selecting another surface requires a new control connection")
-                    # A refresh queued before the initial reply may not have
-                    # received the ID yet. Pin it to the already-bound window.
-                    command = SurfaceMatch(surface="window", width=command.width,
-                                           height=command.height, id=bound_surface["id"])
-                if isinstance(command, SurfaceMatch) and (
-                    matched_surface is None or command.id != matched_surface["id"]
-                ):
-                    last_window_point = (0.5, 0.5)
-                    check_keyboard_focus = False
-                window_id = (matched_surface["id"] if matched_surface and matched_surface["kind"] == "window"
-                             and not isinstance(command, SurfaceMatch) else None)
-                response = dispatch(command, window_id=window_id, match_point=last_window_point,
-                                    check_keyboard_focus=check_keyboard_focus,
-                                    foreground_maintenance=foreground_control or data.get("foregroundControl") is True)
-                if isinstance(command, SurfaceMatch):
-                    if data.get("foregroundControl") is True and command.surface == "window":
-                        if response.get("ok") and response.get("kind") == "window":
-                            first_binding = bound_surface is None
-                            bound_surface = {k: v for k, v in response.items() if k in
-                                             {"id", "kind", "x", "y", "width", "height", "owner", "name"}}
-                            foreground_control = True
-                            if first_binding:
-                                reason = (await presentation.pause() if data.get("startPaused") is True
-                                          else await presentation.activate(bound_surface["id"]))
-                            else:
+                        if not matched_surface or data.get("surfaceId") != matched_surface["id"]:
+                            raise ProtocolError("captured surface is not matched")
+                        if matched_surface["kind"] == "window":
+                            requested_point = last_window_point
+                            if msg_type.startswith("mouse."):
+                                check_keyboard_focus = False
+                                nx, ny = data.get("nx"), data.get("ny")
+                                if (isinstance(nx, bool) or isinstance(ny, bool)
+                                        or not isinstance(nx, (int, float)) or not isinstance(ny, (int, float))
+                                        or not (0 <= nx <= 1 and 0 <= ny <= 1)):
+                                    raise ProtocolError("missing window-relative position")
+                                requested_point = (float(nx), float(ny))
+                            # Validate the latest requested point immediately before
+                            # injection. Foreground maintenance never replaces this
+                            # check, even when periodic matching says ready.
+                            last_window_point = requested_point
+                            if foreground_control and msg_type in {"mouse.click", "mouse.down", "mouse.scroll", "key.down", "key.up"}:
+                                await presentation.focus_for_input()
+                            # Raising may change window geometry. Resolve the actual
+                            # destination only after activation, then check again
+                            # inside mouse injection. Never use stale absolute x/y.
+                            with perf.timed("input.window_control_state"):
+                                reason, bounds = mouse.window_control_state(matched_surface["id"], *requested_point)
+                            if foreground_control and msg_type == "mouse.move" and reason == "window_obscured":
+                                perf.count("input.move_dropped_obscured")
+                                _log_blocked_hit(matched_surface["id"], bounds, requested_point)
+                                pause_own_input()
+                                await websocket.send(json.dumps(ok_response("mouse.move", dropped=True)))
+                                continue
+                            if reason != "ready" or bounds is None:
+                                raise WindowControlPaused(reason)
+                            if msg_type.startswith("key."):
+                                check_keyboard_focus = True
+                                with perf.timed("input.keyboard_focus_state"):
+                                    reason = mouse.window_keyboard_focus_state(matched_surface["id"], *last_window_point)
+                                if reason != "ready":
+                                    raise WindowControlPaused(reason)
+                            if msg_type.startswith("mouse."):
+                                data["x"], data["y"] = mouse.window_relative_point(bounds, float(nx), float(ny))
+                        if not foreground_control:
+                            legacy_input_owned = True
+                        _move_pump.set_blocked_handler(publish_move_pause)
+                    command = parse_message(data)
+                    if isinstance(command, SurfaceMatch) and (data.get("captureId") is not None or capture_lease is not None):
+                        from agent.macos.capture import resolve_capture
+                        lease = resolve_capture(data.get("captureId"))
+                        if lease is None or (capture_lease is not None and lease is not capture_lease):
+                            raise WindowControlPaused("capture_unavailable")
+                        if command.surface != "window" or command.id not in (None, lease.window_id):
+                            raise ProtocolError("control must target the captured window")
+                        capture_lease = lease
+                        lease.stop_callbacks.add(capture_stopped)
+                        command = SurfaceMatch(surface="window", width=command.width, height=command.height, id=lease.window_id)
+                    if isinstance(command, KeyReleaseAll) and not owns_input():
+                        await websocket.send(json.dumps(ok_response("key.releaseAll")))
+                        continue
+                    if isinstance(command, SurfaceMatch) and foreground_control and bound_surface:
+                        if command.surface != "window" or command.id not in (None, bound_surface["id"]):
+                            raise ProtocolError("selecting another surface requires a new control connection")
+                        # A refresh queued before the initial reply may not have
+                        # received the ID yet. Pin it to the already-bound window.
+                        command = SurfaceMatch(surface="window", width=command.width,
+                                               height=command.height, id=bound_surface["id"])
+                    if isinstance(command, SurfaceMatch) and (
+                        matched_surface is None or command.id != matched_surface["id"]
+                    ):
+                        last_window_point = (0.5, 0.5)
+                        check_keyboard_focus = False
+                    window_id = (matched_surface["id"] if matched_surface and matched_surface["kind"] == "window"
+                                 and not isinstance(command, SurfaceMatch) else None)
+                    with perf.timed("dispatch." + type(command).__name__):
+                        response = dispatch(command, window_id=window_id, match_point=last_window_point,
+                                            check_keyboard_focus=check_keyboard_focus,
+                                            foreground_maintenance=foreground_control or data.get("foregroundControl") is True)
+                    if isinstance(command, SurfaceMatch):
+                        if data.get("foregroundControl") is True and command.surface == "window":
+                            if response.get("ok") and response.get("kind") == "window":
+                                first_binding = bound_surface is None
+                                bound_surface = {k: v for k, v in response.items() if k in
+                                                 {"id", "kind", "x", "y", "width", "height", "owner", "name"}}
+                                foreground_control = True
+                                if first_binding:
+                                    reason = (await presentation.pause() if data.get("startPaused") is True
+                                              else await presentation.activate(bound_surface["id"]))
+                                else:
+                                    reason = await presentation.refresh()
+                                response.update(foregroundControl=True, controlAllowed=reason == "ready",
+                                    pauseReason=None if reason == "ready" else reason,
+                                    message=None if reason == "ready" else _PAUSE_MESSAGES[reason])
+                            elif foreground_control:
+                                # The target may be restoring. Keep the bound ID;
+                                # presentation owns readiness, not a sampled hit.
                                 reason = await presentation.refresh()
-                            response.update(foregroundControl=True, controlAllowed=reason == "ready",
-                                pauseReason=None if reason == "ready" else reason,
-                                message=None if reason == "ready" else _PAUSE_MESSAGES[reason])
-                        elif foreground_control:
-                            # The target may be restoring. Keep the bound ID;
-                            # presentation owns readiness, not a sampled hit.
-                            reason = await presentation.refresh()
-                            response = ok_response("surface.match", **bound_surface,
-                                guardedInput=True, foregroundControl=True,
-                                controlAllowed=False,
-                                pauseReason="preparing_window" if reason == "ready" else reason)
-                    matched_surface = response if response and response.get("ok") else None
-                    if not response.get("controlAllowed", False):
-                        pause_own_input()
-            except WindowControlPaused as exc:
-                pause_own_input()
-                if foreground_control:
-                    reason = await presentation.recover(exc.reason)
-                else:
-                    reason = exc.reason
-                response = _pause_response(reason, msg_type)
-            except mouse.WindowHitMismatch:
-                pause_own_input()
-                if foreground_control:
-                    reason = await presentation.recover("window_obscured")
-                else:
-                    reason = "window_obscured"
-                response = _pause_response(reason, msg_type)
-            except ProtocolError as exc:
-                pause_own_input()
-                msg_type = data.get("type") if isinstance(data, dict) else None
-                response = error_response(str(exc), msg_type if isinstance(msg_type, str) else None)
-            except Exception as exc:
-                logger.exception("dispatch failed")
-                msg_type = data.get("type") if isinstance(data, dict) else None
-                response = error_response(
-                    f"dispatch failed: {exc}",
-                    msg_type if isinstance(msg_type, str) else None,
-                )
+                                response = ok_response("surface.match", **bound_surface,
+                                    guardedInput=True, foregroundControl=True,
+                                    controlAllowed=False,
+                                    pauseReason="preparing_window" if reason == "ready" else reason)
+                        matched_surface = response if response and response.get("ok") else None
+                        if not response.get("controlAllowed", False):
+                            pause_own_input()
+                except WindowControlPaused as exc:
+                    perf.count(f"input.paused.{msg_type}.{exc.reason}")
+                    _log_blocked_hit(matched_surface["id"] if matched_surface else None, None,
+                                     last_window_point, reason=exc.reason, msg_type=msg_type)
+                    pause_own_input()
+                    if foreground_control:
+                        reason = await presentation.recover(exc.reason)
+                    else:
+                        reason = exc.reason
+                    response = _pause_response(reason, msg_type)
+                except mouse.WindowHitMismatch:
+                    perf.count(f"input.hit_mismatch.{msg_type}")
+                    pause_own_input()
+                    if foreground_control:
+                        reason = await presentation.recover("window_obscured")
+                    else:
+                        reason = "window_obscured"
+                    response = _pause_response(reason, msg_type)
+                except ProtocolError as exc:
+                    perf.count(f"input.rejected.{msg_type}")
+                    _log_rejected(msg_type, str(exc))
+                    pause_own_input()
+                    msg_type = data.get("type") if isinstance(data, dict) else None
+                    response = error_response(str(exc), msg_type if isinstance(msg_type, str) else None)
+                except Exception as exc:
+                    logger.exception("dispatch failed")
+                    msg_type = data.get("type") if isinstance(data, dict) else None
+                    response = error_response(
+                        f"dispatch failed: {exc}",
+                        msg_type if isinstance(msg_type, str) else None,
+                    )
 
-            if response is not None:
-                if msg_type == "surface.match":
-                    connection_status.update(websocket,
-                        window=connection_status.surface_label(response),
-                        state=_control_status('ready' if response.get('controlAllowed') else str(response.get('pauseReason') or 'matching shared window')))
-                elif response.get('pauseReason'):
-                    connection_status.update(websocket, state=_control_status(str(response['pauseReason'])))
-                await websocket.send(json.dumps(response))
+                if response is not None:
+                    note_reported(msg_type, response)
+                    if msg_type == "surface.match":
+                        connection_status.update(websocket,
+                            window=connection_status.surface_label(response),
+                            state=_control_status('ready' if response.get('controlAllowed') else str(response.get('pauseReason') or 'matching shared window')))
+                    elif response.get('pauseReason'):
+                        connection_status.update(websocket, state=_control_status(str(response['pauseReason'])))
+                    await websocket.send(json.dumps(response))
+            finally:
+                handled_type = data.get("type") if isinstance(data, dict) else None
+                perf.record("ws.handle." + (handled_type if isinstance(handled_type, str) else "invalid"),
+                            (time.perf_counter() - handle_start) * 1000)
     except ConnectionClosed:
         logger.info("client connection closed: %s", peer)
     finally:
@@ -498,6 +589,8 @@ async def handle_client(websocket: ServerConnection) -> None:
 
 
 async def run_server(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT) -> None:
+    perf.start_reporter()
+    lag_monitor = asyncio.create_task(perf.asyncio_lag_monitor(), name="perf-loop-lag")  # noqa: F841
     async with serve(handle_client, host, port) as server:
         sockets = server.sockets or []
         bound = ", ".join(str(s.getsockname()) for s in sockets) or f"{host}:{port}"

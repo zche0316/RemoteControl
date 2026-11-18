@@ -10,6 +10,7 @@ import asyncio
 import logging
 import secrets
 import threading
+import time
 
 import objc
 from Foundation import NSObject
@@ -17,6 +18,7 @@ from AppKit import NSBitmapImageRep, NSBitmapImageFileTypeJPEG, NSImageCompressi
 from Quartz import CIContext, CIImage, CGRectMake
 from CoreMedia import CMSampleBufferGetImageBuffer, CMSampleBufferIsValid, CMTimeMake
 import ScreenCaptureKit as SC
+from agent import perf
 from agent.macos.shared_window import on_main, target_info
 
 log = logging.getLogger(__name__)
@@ -68,17 +70,25 @@ class CaptureObserver(NSObject, protocols=[objc.protocolNamed('SCContentSharingP
         if pixel is None:
             return
         # Avoid accumulating encoded frames or callbacks on a slow browser.
+        perf.count("capture.sck_frames")
         with owner.frame_lock:
             if owner.frame_pending:
+                perf.count("capture.dropped_busy")
                 return
             owner.frame_pending = True
+        encode_start = time.perf_counter()
         try:
             image = CIImage.imageWithCVPixelBuffer_(pixel)
             cg_image = owner.context.createCGImage_fromRect_(image, image.extent())
             rep = NSBitmapImageRep.alloc().initWithCGImage_(cg_image)
             jpeg = rep.representationUsingType_properties_(NSBitmapImageFileTypeJPEG,
                                                           {NSImageCompressionFactor: 0.8})
-            owner.loop.call_soon_threadsafe(owner.deliver, bytes(jpeg))
+            payload = bytes(jpeg)
+            encoded = time.perf_counter()
+            perf.record("capture.encode", (encoded - encode_start) * 1000,
+                        f"{int(image.extent().size.width)}x{int(image.extent().size.height)}")
+            perf.count("capture.sent_kb", len(payload) / 1024)
+            owner.loop.call_soon_threadsafe(owner.deliver, payload, encoded)
         except Exception:
             with owner.frame_lock:
                 owner.frame_pending = False
@@ -114,7 +124,10 @@ class WindowCapture:
             self.frames.get_nowait()
         self.frames.put_nowait(error)
 
-    def deliver(self, frame):
+    def deliver(self, frame, encoded_at=None):
+        if encoded_at is not None:
+            perf.record("capture.encode_to_loop", (time.perf_counter() - encoded_at) * 1000)
+            self.frame_encoded_at = encoded_at
         if self.closed:
             with self.frame_lock:
                 self.frame_pending = False
@@ -194,6 +207,9 @@ class WindowCapture:
         if not ok:
             self.finish(CaptureError(str(error)))
             return
+        log.info('capture config window=%s points=%dx%d pixelScale=%.2f stream=%dx%d fps<=20',
+                 self.window_id, frame.size.width, frame.size.height, float(content_filter.pointPixelScale()),
+                 config.width(), config.height())
         self.stream.startCaptureWithCompletionHandler_(self.started)
 
     async def refresh_geometry(self, bounds):
@@ -208,6 +224,8 @@ class WindowCapture:
             scale = min(2, 1920 / max(width, height))
             self.config.setWidth_(max(2, int(width * scale)))
             self.config.setHeight_(max(2, int(height * scale)))
+            log.info('capture resize window=%s points=%dx%d stream=%dx%d',
+                     self.window_id, width, height, self.config.width(), self.config.height())
             self.stream.updateConfiguration_completionHandler_(self.config,
                 lambda error: self.finish(CaptureError(str(error))) if error else None)
         await on_main(apply)

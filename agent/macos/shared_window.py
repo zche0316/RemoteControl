@@ -35,21 +35,34 @@ from Quartz import (
     kCGWindowListOptionOnScreenOnly, kCGWindowListExcludeDesktopElements, kCGWindowListOptionIncludingWindow,
 )
 
+from agent import perf
 from agent.macos import mouse
 
 logger = logging.getLogger(__name__)
 
 
-async def on_main(callback):
+def _label(callback, label):
+    if label:
+        return label
+    name = getattr(callback, "__qualname__", None) or getattr(callback, "__name__", "callback")
+    return name.replace(".<locals>", "")
+
+
+async def on_main(callback, label=None):
     if threading.current_thread() is threading.main_thread():
         return callback()
     result = Future()
+    name = _label(callback, label)
+    queued = time.perf_counter()
 
     def run():
         if result.cancelled():
             return
+        started = time.perf_counter()
+        perf.record("main.wait", (started - queued) * 1000, name)
         try:
-            value = callback()
+            with perf.timed("main.run." + name):
+                value = callback()
             if not result.done():
                 result.set_result(value)
         except Exception as exc:
@@ -57,7 +70,10 @@ async def on_main(callback):
                 result.set_exception(exc)
 
     callAfter(run)
-    return await asyncio.wait_for(asyncio.wrap_future(result), timeout=4)
+    try:
+        return await asyncio.wait_for(asyncio.wrap_future(result), timeout=4)
+    finally:
+        perf.record("main.roundtrip", (time.perf_counter() - queued) * 1000, name)
 
 
 def target_info(window_id, include_hidden=False):
@@ -138,6 +154,7 @@ class GreenFrame:
         if getattr(self, "_last_geometry", None) == geometry and self.panels and all(panel.isVisible() for panel in self.panels):
             return
         self._last_geometry = geometry
+        perf.count("frame.redraw")
         if not self.panels:
             NSApplication.sharedApplication()
             for _ in range(4):
@@ -304,6 +321,10 @@ class WindowPresentation:
                 AXUIElementSetAttributeValue(element, name, value)
 
     async def focus_for_input(self):
+        with perf.timed("input.focus_for_input"):
+            await self._focus_for_input()
+
+    async def _focus_for_input(self):
         # Explicit remote actions may acquire focus. Timers and pointer hover
         # must never call this method.
         def apply():
@@ -324,8 +345,10 @@ class WindowPresentation:
             return self.paused_reason or "window_focus_unavailable"
         if self.paused_reason:
             return self.paused_reason
-        info = target_info(self.window_id, include_hidden=True)
-        minimized = self.window is not None and attribute(self.window, kAXMinimizedAttribute)
+        with perf.timed("cg.target_info_all"):
+            info = target_info(self.window_id, include_hidden=True)
+        with perf.timed("ax.minimized", self.window_id and str(self.window_id)):
+            minimized = self.window is not None and attribute(self.window, kAXMinimizedAttribute)
         if minimized:
             reason = "window_minimized"
         elif not frame.on_active_space(self):
@@ -364,11 +387,13 @@ class WindowPresentation:
     def _tick(self, _timer):
         if self.timer is None or _timer != self.timer:
             return
+        tick_start = time.perf_counter()
         try:
             now = time.monotonic()
             if now - self._last_status_check >= 0.1:
                 self._last_status_check = now
-                self._refresh()
+                with perf.timed("main.tick.status_refresh"):
+                    self._refresh()
             elif not self.paused_reason and self.window_id is not None:
                 # Geometry only: avoid Accessibility round trips on every frame.
                 items = CGWindowListCopyWindowInfo(kCGWindowListOptionIncludingWindow, self.window_id) or []
@@ -383,6 +408,8 @@ class WindowPresentation:
             if self.timer is not None:
                 self.timer.invalidate()
                 self.timer = None
+        finally:
+            perf.record("main.tick", (time.perf_counter() - tick_start) * 1000)
 
     async def refresh(self):
         waiting_id = await on_main(lambda: self.waiting_window_id

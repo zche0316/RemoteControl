@@ -151,3 +151,21 @@ RTC control inputs carry their `controlId`. The sharer rejects legacy/unscoped
 inputs and those from an old authorization, including after selecting a new
 same-sized window. Both participants must reload the updated webpage. This
 does not replace capture-lease validation or the per-event hit guards.
+
+## Responsiveness diagnostics
+
+RemoteAgent writes a `perf summary` to `~/Library/Logs/RemoteAgent.log` every
+5 seconds while there is activity, plus rate-limited `slow …` lines for single
+operations over 50ms. `REMOTEAGENT_PERF=0` disables it;
+`REMOTEAGENT_PERF_INTERVAL` and `REMOTEAGENT_PERF_SLOW_MS` tune it.
+
+| Metric | Meaning |
+| --- | --- |
+| `ws.handle.<type>` | Time the control socket spends on one message; `busy` near/over 100% for `mouse.move` means input queues up |
+| `ws.control.backlog_frames` | Received but unread control messages (>0 = latency is growing) |
+| `input.presentation_refresh`, `input.window_control_state`, `input.focus_for_input` | Per-event guard steps before injection |
+| `main.wait`, `main.roundtrip`, `main.run.*`, `main.lag` | Cocoa main-thread queueing and work |
+| `main.tick`, `main.tick.status_refresh`, `ax.minimized`, `cg.target_info_all` | 60Hz frame-follow timer and its Accessibility/WindowServer calls |
+| `pump.inject[.drag]`, `pump.coalesced` | Cursor injection time and moves replaced before injection |
+| `loop.lag` | asyncio loop scheduling delay (sync work blocking the loop) |
+| `capture.encode`, `capture.sent_kb` (KB/s), `capture.dropped_busy`, `capture.encode_to_sent`, `capture.ws_send`, `capture.geometry_poll` | Native capture pipeline cost and back-pressure |

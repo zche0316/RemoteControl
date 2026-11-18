@@ -2,8 +2,11 @@
 import asyncio
 import json
 import logging
+import time
 from urllib.parse import urlparse
 from websockets.exceptions import ConnectionClosed
+
+from agent import perf
 
 log = logging.getLogger(__name__)
 
@@ -57,12 +60,19 @@ async def handle_capture(websocket):
                     continue
                 if isinstance(frame, Exception):
                     raise frame
+                send_start = time.perf_counter()
                 await websocket.send(frame)
+                done = time.perf_counter()
+                perf.record("capture.ws_send", (done - send_start) * 1000)
+                encoded_at = getattr(capture, "frame_encoded_at", None)
+                if encoded_at is not None:
+                    perf.record("capture.encode_to_sent", (done - encoded_at) * 1000)
                 capture.consumed()
 
         async def geometry():
             while not capture.closed:
-                info = target_info(capture.window_id, include_hidden=True)
+                with perf.timed("capture.geometry_poll"):
+                    info = target_info(capture.window_id, include_hidden=True)
                 if info is None:
                     raise CaptureError('The shared window was closed.')
                 await capture.refresh_geometry(info['kCGWindowBounds'])
