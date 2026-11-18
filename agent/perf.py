@@ -1,7 +1,8 @@
 """Low-overhead latency counters for diagnosing remote-control responsiveness.
 
-Every interval (default 5s) one summary line per active metric is written to
-RemoteAgent.log under the ``agent.perf`` logger. Individual operations slower
+Every interval (default 5s) with control or capture activity, one summary line
+per active metric is written to RemoteAgent.log under the ``agent.perf`` logger.
+Idle intervals (only background lag probes) are not logged. Individual operations slower
 than the slow threshold are also logged (rate-limited per metric).
 
 Environment:
@@ -23,6 +24,9 @@ ENABLED = os.environ.get("REMOTEAGENT_PERF", "1") != "0"
 INTERVAL = float(os.environ.get("REMOTEAGENT_PERF_INTERVAL", "5") or 5)
 SLOW_MS = float(os.environ.get("REMOTEAGENT_PERF_SLOW_MS", "50") or 50)
 _MAX_SAMPLES = 4096
+# Background probes always produce samples; on their own they do not make an
+# interval worth logging (slow probe samples are still logged individually).
+_PROBES = frozenset({"loop.lag", "main.lag"})
 
 _lock = threading.Lock()
 _timings: dict[str, list[float]] = {}
@@ -90,6 +94,8 @@ def flush(elapsed: float | None = None) -> list[str]:
         _timings.clear()
         _counters.clear()
         _gauges.clear()
+    if not (set(timings) | set(counters) | set(gauges)) - _PROBES:
+        return []
     lines = []
     for name in sorted(timings):
         samples = sorted(timings[name])
