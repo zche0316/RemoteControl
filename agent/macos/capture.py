@@ -26,6 +26,13 @@ leases = {}  # Accessed only by the WebSocket asyncio loop.
 _picker_owner = None  # Accessed only on the Cocoa main thread.
 _native_captures = set()
 
+# CIContext returns an owned CGImage. PyObjC must adopt that reference.
+objc.registerMetaDataForSelector(
+    b"CIContext",
+    b"createCGImage:fromRect:",
+    {"retval": {"already_cfretained": True}},
+)
+
 
 def resolve_capture(token):
     capture = leases.get(token) if isinstance(token, str) else None
