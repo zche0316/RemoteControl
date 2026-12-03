@@ -1,8 +1,22 @@
 # Foreground window control
 
-Single-window control uses the same captured WindowServer ID throughout a
-connection. The initial unique video-size match is unchanged. Once bound,
-refreshes never select a different window by size.
+Screen pixels are captured only by the browser's `getDisplayMedia()` flow.
+RemoteAgent does not capture video. Before controlling a window, the webpage
+sends `surface.select` and RemoteAgent displays a local window list. The sharing
+user must choose the same window they shared and select **Allow control**.
+Only that local confirmation supplies the WindowServer ID; an initial
+`surface.match` request, including one with a supplied ID, cannot authorize it.
+
+The browser cannot prove that the selected control target matches the video.
+The sharing user must check the application and window title. Window titles
+stay local in the picker and are not sent to the meeting database.
+
+Cancel, a 120-second timeout, or a dropped connection dismisses the picker
+without enabling input. A new connection or replaced capture requires another
+confirmation. Refreshes track the confirmed ID across window moves and resizes.
+Windows on other Spaces are listed for selection, while input still requires
+visible geometry, focus and hit-test checks. Screen sharing itself continues
+if confirmation is cancelled.
 
 The webpage requests `foregroundControl: true` on `surface.match`. The agent
 uniquely associates the window with its owning application's Accessibility

@@ -1,5 +1,5 @@
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 from types import SimpleNamespace
 
 from agent.macos import mouse
@@ -155,18 +155,24 @@ class AgentInjectionTests(unittest.IsolatedAsyncioTestCase):
 
         class Socket:
             remote_address = ('127.0.0.1', 1234)
+            state = SimpleNamespace(name='OPEN')
             sent = []
 
             async def send(self, value):
                 self.sent.append(json.loads(value))
 
             async def __aiter__(self):
-                yield json.dumps({'type': 'surface.match', 'surface': 'window', 'width': 400, 'height': 400})
+                yield json.dumps({'type': 'surface.select'})
                 yield json.dumps({'type': 'mouse.click', 'surfaceId': 42, 'nx': 0.5, 'ny': 0.5, 'x': 200, 'y': 200})
 
         socket = Socket()
         matched = {'id': 42, 'kind': 'window', 'x': 0, 'y': 0, 'width': 400, 'height': 400}
-        with (patch.object(server._move_pump, 'start'),
+        presentation = Mock(activate=AsyncMock(return_value='ready'),
+                            refresh=AsyncMock(return_value='ready'),
+                            pause=AsyncMock(), close=AsyncMock())
+        with (patch.object(server, 'select_window', AsyncMock(return_value=42)),
+              patch.object(server, 'WindowPresentation', return_value=presentation),
+              patch.object(server._move_pump, 'start'),
               patch.object(server.mouse, 'match_captured_surface', return_value=matched),
               patch.object(server.mouse, 'window_control_state', return_value=('window_obscured', window(42, 0, 0, 400, 400)['kCGWindowBounds'])),
               patch.object(server.mouse, 'click') as click,
@@ -182,13 +188,14 @@ class AgentInjectionTests(unittest.IsolatedAsyncioTestCase):
 
         class Socket:
             remote_address = ('127.0.0.1', 1234)
+            state = SimpleNamespace(name='OPEN')
             sent = []
 
             async def send(self, value):
                 self.sent.append(json.loads(value))
 
             async def __aiter__(self):
-                yield json.dumps({'type': 'surface.match', 'surface': 'window', 'width': 400, 'height': 400})
+                yield json.dumps({'type': 'surface.select'})
                 yield json.dumps({'type': 'mouse.click', 'surfaceId': 42, 'nx': 0.25, 'ny': 0.5,
                                   'x': 100, 'y': 200})
 
@@ -196,7 +203,12 @@ class AgentInjectionTests(unittest.IsolatedAsyncioTestCase):
         target = window(42, 0, 0, 400, 400, pid=100)
         cover = window(43, 0, 0, 150, 400, pid=100)
         matched = {'id': 42, 'kind': 'window', 'x': 0, 'y': 0, 'width': 400, 'height': 400}
-        with (patch.object(server._move_pump, 'start'),
+        presentation = Mock(activate=AsyncMock(return_value='ready'),
+                            refresh=AsyncMock(return_value='ready'),
+                            pause=AsyncMock(), close=AsyncMock())
+        with (patch.object(server, 'select_window', AsyncMock(return_value=42)),
+              patch.object(server, 'WindowPresentation', return_value=presentation),
+              patch.object(server._move_pump, 'start'),
               patch.object(server.mouse, 'match_captured_surface', return_value=matched),
               patch.object(server.mouse, 'CGWindowListCopyWindowInfo', return_value=[cover, target]),
               patch.object(server.mouse, 'window_hit_at', side_effect=lambda x, y: 43 if x < 150 else 42),

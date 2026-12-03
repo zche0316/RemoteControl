@@ -1,3 +1,4 @@
+from types import SimpleNamespace
 import json
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
@@ -87,7 +88,7 @@ class ForegroundProtocolTests(unittest.IsolatedAsyncioTestCase):
         from agent import server
         matched = dict(id=42, kind="window", x=10, y=20, width=400, height=300)
         messages = [
-            dict(type="surface.match", surface="window", width=400, height=300, foregroundControl=True),
+            dict(type="surface.select"),
             dict(type="surface.pause", surfaceId=42),
             dict(type="mouse.click", surfaceId=42, x=210, y=170, nx=0.5, ny=0.5),
             dict(type="surface.activate", surfaceId=99),
@@ -97,6 +98,7 @@ class ForegroundProtocolTests(unittest.IsolatedAsyncioTestCase):
 
         class Socket:
             remote_address = ("127.0.0.1", 1234)
+            state = SimpleNamespace(name="OPEN")
 
             def __init__(self):
                 self.sent = []
@@ -114,7 +116,8 @@ class ForegroundProtocolTests(unittest.IsolatedAsyncioTestCase):
         presentation.pause = AsyncMock(return_value="paused_by_sharer")
         presentation.refresh = AsyncMock(return_value="paused_by_sharer")
         presentation.close = AsyncMock()
-        with (patch.object(server, "WindowPresentation", return_value=presentation),
+        with (patch.object(server, "select_window", AsyncMock(return_value=42)),
+              patch.object(server, "WindowPresentation", return_value=presentation),
               patch.object(server._move_pump, "start"),
               patch.object(server.mouse, "match_captured_surface", return_value=matched),
               patch.object(server.mouse, "window_control_state", return_value=("ready", info()["kCGWindowBounds"])),

@@ -16,6 +16,7 @@ from websockets.exceptions import ConnectionClosed
 
 from agent.macos import keyboard, mouse
 from agent.macos.shared_window import WindowPresentation
+from agent.macos.window_picker import select_window
 from agent import connection_status
 from agent.protocol import (
     KeyDown,
@@ -42,6 +43,8 @@ DEFAULT_PORT = 8765
 _MOVE_HZ = 90.0
 
 _PAUSE_MESSAGES = {
+    "window_selection_required": "Select the shared window in RemoteAgent to allow control.",
+    "window_selection_pending": "Waiting for local window confirmation.",
     "window_unavailable": "Shared window is unavailable. Restore it to resume control.",
     "window_not_frontmost": "Remote control paused. Bring the shared window to the front to resume.",
     "window_obscured": "Remote control paused. Move the covering window away to resume.",
@@ -152,7 +155,7 @@ _move_pump = MovePump()
 
 
 def screen_info_response() -> dict[str, Any]:
-    return ok_response("screen.info", **mouse.main_display_bounds())
+    return ok_response("screen.info", windowConfirmation=True, **mouse.main_display_bounds())
 
 
 def _pause_active_input() -> None:
@@ -271,6 +274,37 @@ async def handle_client(websocket: ServerConnection) -> None:
                                              browser=data.get("browser"), tab=data.get("tab"))
                     await websocket.send(json.dumps(ok_response("session.identify")))
                     continue
+                if msg_type == "surface.select":
+                    # Only this local dialog may choose a target for the new flow.
+                    _pause_active_input()
+                    if foreground_control:
+                        await presentation.close()
+                    presentation = WindowPresentation()
+                    foreground_control = False
+                    bound_surface = matched_surface = None
+                    connection_status.update(websocket, state="Waiting for local window confirmation")
+                    await websocket.send(json.dumps(_pause_response("window_selection_pending", "surface.select")))
+                    selected_id = await select_window(websocket)
+                    if websocket.state.name != "OPEN":
+                        break
+                    selected = (mouse.match_captured_surface("window", 0, 0, selected_id)
+                                if selected_id is not None else None)
+                    if selected is None:
+                        await websocket.send(json.dumps(_pause_response("window_selection_required", "surface.select")))
+                        continue
+                    bound_surface = selected
+                    foreground_control = True
+                    reason = await presentation.activate(selected_id)
+                    matched_surface = selected if reason == "ready" else None
+                    last_window_point = (0.5, 0.5)
+                    check_keyboard_focus = False
+                    response = ok_response("surface.select", **selected, guardedInput=True,
+                        foregroundControl=True, controlAllowed=reason == "ready",
+                        pauseReason=None if reason == "ready" else reason)
+                    connection_status.update(websocket, window=connection_status.surface_label(selected),
+                        state="Connected · ready" if reason == "ready" else "Paused · " + reason)
+                    await websocket.send(json.dumps(response))
+                    continue
                 if msg_type in {"surface.activate", "surface.pause"}:
                     if not foreground_control or not bound_surface or data.get("surfaceId") != bound_surface["id"]:
                         raise ProtocolError("captured window is not bound to this connection")
@@ -319,6 +353,9 @@ async def handle_client(websocket: ServerConnection) -> None:
                         if msg_type.startswith("mouse."):
                             data["x"], data["y"] = mouse.window_relative_point(bounds, float(nx), float(ny))
                 command = parse_message(data)
+                if isinstance(command, SurfaceMatch) and command.surface != "monitor" and bound_surface is None:
+                    await websocket.send(json.dumps(_pause_response("window_selection_required", "surface.match")))
+                    continue
                 if isinstance(command, SurfaceMatch) and foreground_control and bound_surface:
                     if command.surface != "window" or command.id not in (None, bound_surface["id"]):
                         raise ProtocolError("selecting another surface requires a new control connection")

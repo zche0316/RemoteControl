@@ -30,6 +30,7 @@ from Quartz import (
     kCGNullWindowID,
     kCGWindowListExcludeDesktopElements,
     kCGWindowListOptionOnScreenOnly,
+    kCGWindowListOptionAll,
     kCGEventLeftMouseDown,
     kCGEventLeftMouseDragged,
     kCGEventLeftMouseUp,
@@ -120,9 +121,9 @@ def list_displays() -> list[dict[str, float | int]]:
     return out
 
 
-def list_windows() -> list[dict[str, float | str | int]]:
-    """On-screen layer-0 windows. kCGWindowBounds is already Quartz top-left."""
-    options = kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements
+def list_windows(include_hidden: bool = False) -> list[dict[str, float | str | int]]:
+    """Layer-0 windows; optionally include other Spaces for local selection."""
+    options = (kCGWindowListOptionAll if include_hidden else kCGWindowListOptionOnScreenOnly) | kCGWindowListExcludeDesktopElements
     raw = CGWindowListCopyWindowInfo(options, kCGNullWindowID) or []
     out: list[dict[str, float | str | int]] = []
     for info in raw:
@@ -201,7 +202,7 @@ def match_captured_surface(surface: str, video_width: float, video_height: float
     if kind == "monitor":
         items = [{"kind": "monitor", **d} for d in list_displays()]
     else:
-        items = [{"kind": "window", **w} for w in list_windows()]
+        items = [{"kind": "window", **w} for w in list_windows(include_hidden=surface_id is not None)]
     if surface_id is not None:
         items = [item for item in items if item.get("id") == surface_id]
     # Once identified, the window ID remains stable across moves and resizes.
