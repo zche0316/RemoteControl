@@ -173,6 +173,19 @@ class WindowPresentation:
     async def activate(self, window_id):
         try:
             reason = await on_main(lambda: self._activate(window_id))
+            if reason == "window_binding_unavailable":
+                # Some apps expose AX windows only after activation on their Space.
+                # The user already selected this WindowServer ID; do not guess a new one.
+                logger.info("activating selected application before AX binding id=%s", window_id)
+                for _ in range(8):
+                    preparation = await on_main(lambda: self._prepare_binding(window_id))
+                    if preparation != "ready":
+                        reason = preparation
+                        break
+                    await asyncio.sleep(.1)
+                    reason = await on_main(lambda: self._activate(window_id))
+                    if reason != "window_binding_unavailable":
+                        break
             if reason == "ready":
                 # Activation is asynchronous. Give WindowServer time to switch
                 # apps or finish the restore animation before latching a pause.
@@ -202,6 +215,19 @@ class WindowPresentation:
             logger.exception("could not activate the shared window")
             await self.pause("window_focus_unavailable")
             return "window_focus_unavailable"
+
+    def _prepare_binding(self, window_id):
+        if frame.owner is not None and frame.owner is not self:
+            return "window_in_use"
+        if not AXIsProcessTrusted():
+            return "window_focus_unavailable"
+        info = target_info(window_id, include_hidden=True)
+        if info is None:
+            return "window_unavailable"
+        app = NSRunningApplication.runningApplicationWithProcessIdentifier_(int(info["kCGWindowOwnerPID"]))
+        if app is None:
+            return "window_unavailable"
+        return "ready" if app.activateWithOptions_(NSApplicationActivateIgnoringOtherApps) else "window_not_frontmost"
 
     def _activate(self, window_id):
         if frame.owner is not None and frame.owner is not self:

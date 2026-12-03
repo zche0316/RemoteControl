@@ -2,20 +2,28 @@
 
 Screen pixels are captured only by the browser's `getDisplayMedia()` flow.
 RemoteAgent does not capture video. Before controlling a window, the webpage
-sends `surface.select` and RemoteAgent displays a local window list. The sharing
-user must choose the same window they shared and select **Allow control**.
+sends `surface.select` and RemoteAgent enters desktop window-selection mode.
+Move the pointer over the real shared window to see a green outline and its
+application/title, click it, then select **Allow control**. **Choose another**
+returns to hover selection; Escape, right-click or **Cancel** exits without
+authorizing input. The selection click is consumed by the overlay instead of
+being delivered to the underlying application. Overlays cover each display and
+join desktop/full-screen Spaces, so the user can switch desktops before clicking.
 Only that local confirmation supplies the WindowServer ID; an initial
 `surface.match` request, including one with a supplied ID, cannot authorize it.
 
 The browser cannot prove that the selected control target matches the video.
-The sharing user must check the application and window title. Window titles
-stay local in the picker and are not sent to the meeting database.
+The sharing user must check the highlighted window and its application/title.
+Window titles stay local in the picker and are not sent to the meeting database.
 
 Cancel, a 120-second timeout, or a dropped connection dismisses the picker
 without enabling input. A new connection or replaced capture requires another
 confirmation. Refreshes track the confirmed ID across window moves and resizes.
-Windows on other Spaces are listed for selection, while input still requires
-visible geometry, focus and hit-test checks. Screen sharing itself continues
+Before binding a confirmed target on another Space, the agent can activate
+its owning application and retry the exact ID while Accessibility populates
+its windows. If the app still exposes no matching AX window, selection fails
+without choosing a different window. Input still requires visible geometry,
+focus and hit-test checks. Screen sharing itself continues
 if confirmation is cancelled.
 
 The webpage requests `foregroundControl: true` on `surface.match`. The agent
