@@ -439,7 +439,9 @@ async def handle_client(websocket: ServerConnection) -> None:
         released = keyboard.release_all()
         if released:
             logger.info("released %s held key(s) on disconnect", released)
-        logger.info("client disconnected: %s", peer)
+        logger.info("client disconnected: %s code=%s reason=%s", peer,
+                    getattr(websocket, "close_code", None),
+                    getattr(websocket, "close_reason", None))
 
 
 async def run_server(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT) -> None:
