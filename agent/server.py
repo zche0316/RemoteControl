@@ -43,6 +43,7 @@ DEFAULT_PORT = 8765
 _MOVE_HZ = 90.0
 
 _PAUSE_MESSAGES = {
+    "preparing_window": "Restoring the confirmed window. Control will resume automatically.",
     "window_selection_required": "Select the shared window in RemoteAgent to allow control.",
     "window_selection_pending": "Waiting for local window confirmation.",
     "window_unavailable": "Shared window is unavailable. Restore it to resume control.",
@@ -155,7 +156,7 @@ _move_pump = MovePump()
 
 
 def screen_info_response() -> dict[str, Any]:
-    return ok_response("screen.info", windowConfirmation=True, **mouse.main_display_bounds())
+    return ok_response("screen.info", windowConfirmation=True, continuousWindowControl=True, **mouse.main_display_bounds())
 
 
 def _pause_active_input() -> None:
@@ -246,12 +247,18 @@ async def handle_client(websocket: ServerConnection) -> None:
     matched_surface: dict[str, Any] | None = None
     last_window_point = (0.5, 0.5)
     check_keyboard_focus = False
-    presentation = WindowPresentation()
+    presentation = WindowPresentation(continuous=True)
     foreground_control = False
     bound_surface = None
 
     async def publish_move_pause(reason: str) -> None:
         keyboard.release_all()
+        if foreground_control and presentation.continuous is True:
+            # A hover cannot permanently stop the controller before its click.
+            # The move pump already releases unsafe drags; never replay them.
+            if reason in {"window_obscured", "window_not_frontmost", "window_unavailable"}:
+                await websocket.send(json.dumps(ok_response("mouse.move", dropped=True)))
+                return
         if foreground_control:
             await presentation.pause(reason)
         connection_status.update(websocket, state="Paused · " + reason)
@@ -279,7 +286,7 @@ async def handle_client(websocket: ServerConnection) -> None:
                     _pause_active_input()
                     if foreground_control:
                         await presentation.close()
-                    presentation = WindowPresentation()
+                    presentation = WindowPresentation(continuous=True)
                     foreground_control = False
                     bound_surface = matched_surface = None
                     connection_status.update(websocket, state="Waiting for local window confirmation")
@@ -321,12 +328,19 @@ async def handle_client(websocket: ServerConnection) -> None:
                     await websocket.send(json.dumps(response))
                     continue
                 if msg_type in {"mouse.move", "mouse.down", "mouse.up", "mouse.click", "mouse.scroll", "key.down", "key.up"}:
-                    if foreground_control:
-                        reason = await presentation.refresh()
-                        if reason != "ready":
-                            raise WindowControlPaused(reason)
+                    parse_message(data)  # Validate before any native focus changes.
                     if not matched_surface or data.get("surfaceId") != matched_surface["id"]:
                         raise ProtocolError("captured surface is not matched")
+                    if foreground_control:
+                        reason = (await presentation.focus_for_input()
+                                  if presentation.continuous is True and msg_type != "mouse.move"
+                                  else await presentation.refresh())
+                        if reason != "ready":
+                            raise WindowControlPaused(reason)
+                        # Focus restoration can await a Space/restore animation.
+                        # A revoked connection must never deliver the queued input.
+                        if presentation.continuous is True and websocket.state.name != "OPEN":
+                            break
                     if matched_surface["kind"] == "window":
                         requested_point = last_window_point
                         if msg_type.startswith("mouse."):
@@ -344,6 +358,10 @@ async def handle_client(websocket: ServerConnection) -> None:
                         last_window_point = requested_point
                         reason, bounds = mouse.window_control_state(matched_surface["id"], *requested_point)
                         if reason != "ready" or bounds is None:
+                            if presentation.continuous is True and msg_type == "mouse.move":
+                                _pause_active_input()
+                                await websocket.send(json.dumps(ok_response("mouse.move", dropped=True)))
+                                continue
                             raise WindowControlPaused(reason)
                         if msg_type.startswith("key."):
                             check_keyboard_focus = True
@@ -384,7 +402,8 @@ async def handle_client(websocket: ServerConnection) -> None:
                                           else await presentation.activate(bound_surface["id"]))
                             else:
                                 reason = await presentation.refresh()
-                            if reason == "ready" and not response.get("controlAllowed") and not first_binding:
+                            if (presentation.continuous is not True and reason == "ready"
+                                    and not response.get("controlAllowed") and not first_binding):
                                 reason = await presentation.pause(response.get("pauseReason") or "window_obscured")
                             response.update(foregroundControl=True, controlAllowed=reason == "ready",
                                 pauseReason=None if reason == "ready" else reason,
@@ -397,14 +416,25 @@ async def handle_client(websocket: ServerConnection) -> None:
                         _pause_active_input()
             except WindowControlPaused as exc:
                 _pause_active_input()
-                if foreground_control:
-                    await presentation.pause(exc.reason)
-                response = _pause_response(exc.reason, msg_type)
+                if foreground_control and presentation.continuous is True and exc.reason in {
+                    "window_obscured", "window_not_frontmost", "window_unavailable"
+                }:
+                    # Keep authorization. Periodic refresh can report ready again;
+                    # no input is posted to an obscuring window or the desktop.
+                    logger.info("confirmed-window input deferred id=%s reason=%s", bound_surface["id"], exc.reason)
+                    response = _pause_response("preparing_window", msg_type)
+                else:
+                    if foreground_control:
+                        await presentation.pause(exc.reason)
+                    response = _pause_response(exc.reason, msg_type)
             except mouse.WindowHitMismatch:
                 _pause_active_input()
-                if foreground_control:
-                    await presentation.pause("window_obscured")
-                response = _pause_response("window_obscured", msg_type)
+                if foreground_control and presentation.continuous is True:
+                    response = _pause_response("preparing_window", msg_type)
+                else:
+                    if foreground_control:
+                        await presentation.pause("window_obscured")
+                    response = _pause_response("window_obscured", msg_type)
             except ProtocolError as exc:
                 _pause_active_input()
                 msg_type = data.get("type") if isinstance(data, dict) else None

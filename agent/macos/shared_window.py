@@ -1,7 +1,8 @@
 """Explicit foreground ownership and a non-activating frame for one shared window.
 
 All AppKit and Accessibility work runs on the Cocoa main thread. Polling and
-the frame timer never raise windows: only start/resume may change focus.
+the frame timer never raise windows. Continuous mode restores the confirmed
+window only for input, start, or resume.
 """
 from __future__ import annotations
 
@@ -160,7 +161,8 @@ frame = GreenFrame()
 
 
 class WindowPresentation:
-    def __init__(self):
+    def __init__(self, continuous=False):
+        self.continuous = continuous
         self.window_id = None
         self.pid = None
         self.app = None
@@ -180,13 +182,19 @@ class WindowPresentation:
                     reason = await on_main(lambda: self._refresh(latch=False))
                     if reason == "ready":
                         ready_samples += 1
-                        if ready_samples >= 3:
+                        if self.continuous or ready_samples >= 3:
                             return await on_main(self._refresh)
                         continue
                     ready_samples = 0
-                    # An AXRaise during a minimize/restore animation can return
-                    # CannotComplete. Retry only inside this explicit action.
-                    await on_main(self._raise_target)
+                    # Retrying an AXRaise alone cannot recover application focus
+                    # if another app became active during the restore animation.
+                    if self.continuous:
+                        retry = await on_main(lambda: self._activate(window_id))
+                        if retry != "ready":
+                            reason = retry
+                            break
+                    else:
+                        await on_main(self._raise_target)
             await self.pause(reason)
             logger.info("shared-window activation id=%s paused=%s", window_id, reason)
             return reason
@@ -242,7 +250,52 @@ class WindowPresentation:
                 AXUIElementSetAttributeValue(element, name, value)
         return error
 
+    def _refresh_continuous(self):
+        # Authorization survives focus, stacking, Space and minimize changes.
+        # Polling never steals focus; an input request restores the same ID.
+        if self.paused_reason == "paused_by_sharer":
+            return "paused_by_sharer"
+        if self.window is None:
+            return self.paused_reason or "window_binding_unavailable"
+        if frame.owner is not self:
+            return "window_in_use"
+        info = target_info(self.window_id, include_hidden=True)
+        if info is None or int(info.get("kCGWindowOwnerPID") or 0) != self.pid:
+            frame.hide(self)
+            return "window_unavailable"
+        if not AXIsProcessTrusted():
+            frame.hide(self)
+            return "window_focus_unavailable"
+        front = NSWorkspace.sharedWorkspace().frontmostApplication()
+        focused = attribute(self.app, kAXFocusedWindowAttribute)
+        visible = target_info(self.window_id)
+        if (visible is not None and front is not None and int(front.processIdentifier()) == self.pid
+                and focused is not None and CFEqual(focused, self.window)
+                and not attribute(self.window, kAXMinimizedAttribute)):
+            frame.show(self, visible["kCGWindowBounds"])
+        else:
+            frame.hide(self)
+        self.paused_reason = None
+        if self.timer is None:
+            self.timer = NSTimer.scheduledTimerWithTimeInterval_repeats_block_(0.1, True, self._tick)
+        return "ready"
+
+    async def focus_for_input(self):
+        if not self.continuous:
+            return await self.refresh()
+        reason = await self.refresh()
+        if reason != "ready":
+            return reason
+        focused = await on_main(lambda: self._refresh(latch=False))
+        if focused == "ready":
+            return "ready"
+        # Reuse the verified AX window; never activate another candidate by size.
+        logger.info("restoring confirmed window for input id=%s reason=%s", self.window_id, focused)
+        return await self.activate(self.window_id)
+
     def _refresh(self, latch=True):
+        if self.continuous and latch:
+            return self._refresh_continuous()
         if self.window is None:
             return self.paused_reason or "window_focus_unavailable"
         info = target_info(self.window_id)
