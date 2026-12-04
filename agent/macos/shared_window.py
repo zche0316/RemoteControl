@@ -117,6 +117,7 @@ class GreenFrame:
     def __init__(self):
         self.owner = None
         self.panels = []
+        self._shown = None
 
     def show(self, owner, bounds):
         if self.owner is not owner:
@@ -140,7 +141,10 @@ class GreenFrame:
             mouse.set_input_transparent_windows(panel.windowNumber() for panel in self.panels)
         x, y = float(bounds["X"]), float(bounds["Y"])
         width, height = float(bounds["Width"]), float(bounds["Height"])
-        bottom = mouse.main_display_bounds()["height"] - y - height
+        geometry = (owner, x, y, width, height, mouse.main_display_bounds()["height"])
+        if self._shown == geometry and all(panel.isVisible() for panel in self.panels):
+            return
+        bottom = geometry[-1] - y - height
         t = min(3.0, width / 2, height / 2)
         # Inset strips stay visible even for maximized/fullscreen windows. The
         # hit-test excludes precisely these registered click-through panels.
@@ -150,11 +154,14 @@ class GreenFrame:
         for panel, frame in zip(self.panels, frames):
             panel.setFrame_display_(frame, True)
             panel.orderFrontRegardless()
+        self._shown = geometry
 
     def hide(self, owner):
         if self.owner is owner:
+            self._shown = None
             for panel in self.panels:
-                panel.orderOut_(None)
+                if panel.isVisible():
+                    panel.orderOut_(None)
 
 
 frame = GreenFrame()
@@ -293,11 +300,11 @@ class WindowPresentation:
             frame.hide(self)
             return "window_focus_unavailable"
         front = NSWorkspace.sharedWorkspace().frontmostApplication()
-        focused = attribute(self.app, kAXFocusedWindowAttribute)
         visible = target_info(self.window_id)
+        # Polling/hover must not wait for cross-process AX focus queries. Actual
+        # click, wheel and key input checks focus immediately before injection.
         if (visible is not None and front is not None and int(front.processIdentifier()) == self.pid
-                and focused is not None and CFEqual(focused, self.window)
-                and not attribute(self.window, kAXMinimizedAttribute)):
+                and mouse.window_hit_at(*mouse.window_relative_point(visible["kCGWindowBounds"], .5, .5)) == self.window_id):
             frame.show(self, visible["kCGWindowBounds"])
         else:
             frame.hide(self)

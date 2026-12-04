@@ -419,7 +419,16 @@ async def handle_client(websocket: ServerConnection) -> None:
                         # periodic surface.match must not resume from an older,
                         # safe point while this point is still blocked.
                         last_window_point = requested_point
-                        reason, bounds = mouse.window_control_state(matched_surface["id"], *requested_point)
+                        # WindowServer queries can stall under desktop load.
+                        # Keep intake responsive while this read-only guard runs.
+                        reason, bounds = await asyncio.to_thread(
+                            mouse.window_control_state, matched_surface["id"], *requested_point)
+                        if getattr(getattr(websocket, "state", None), "name", "OPEN") != "OPEN":
+                            break
+                        if input_stream.current_stale:
+                            input_stream.dropped += 1
+                            await websocket.send(json.dumps(ok_response(msg_type, dropped=True)))
+                            continue
                         if reason != "ready" or bounds is None:
                             if presentation.continuous is True and msg_type == "mouse.move":
                                 _pause_active_input()
@@ -451,8 +460,12 @@ async def handle_client(websocket: ServerConnection) -> None:
                     check_keyboard_focus = False
                 window_id = (matched_surface["id"] if matched_surface and matched_surface["kind"] == "window"
                              and not isinstance(command, SurfaceMatch) else None)
-                response = dispatch(command, window_id=window_id, match_point=last_window_point,
-                                    check_keyboard_focus=check_keyboard_focus)
+                if isinstance(command, SurfaceMatch):
+                    response = await asyncio.to_thread(dispatch, command, window_id=window_id,
+                        match_point=last_window_point, check_keyboard_focus=check_keyboard_focus)
+                else:
+                    response = dispatch(command, window_id=window_id, match_point=last_window_point,
+                                        check_keyboard_focus=check_keyboard_focus)
                 if isinstance(command, SurfaceMatch):
                     if data.get("foregroundControl") is True and command.surface == "window":
                         if response.get("ok") and response.get("kind") == "window":
