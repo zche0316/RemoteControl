@@ -17,8 +17,12 @@ The sharing user must check the highlighted window and its application/title.
 Window titles stay local in the picker and are not sent to the meeting database.
 
 Cancel, a 120-second timeout, or a dropped connection dismisses the picker
-without enabling input. A new connection or replaced capture requires another
-confirmation. Refreshes track the confirmed ID across window moves and resizes.
+without enabling input. A replaced capture or deliberate disconnect requires another
+confirmation. An abnormal transport disconnect retains the confirmed target in memory
+for 60 seconds. Only the same meeting, capture and control session with its private
+resume credential can reclaim it; the owning process and exact window are checked
+again. Manual pause remains paused. Expired credentials, Agent restart and closed
+targets require local confirmation again. Offline input is discarded, never replayed. Refreshes track the confirmed ID across window moves and resizes.
 Before binding a confirmed target on another Space, the agent can activate
 its owning application and retry the exact ID while Accessibility populates
 its windows. If the app still exposes no matching AX window, selection fails
@@ -51,7 +55,7 @@ the desktop. A closed target never transfers authorization to another window.
 
 **Pause control** remains a deliberate latch: refresh and input cannot clear
 it. **Resume control** sends `surface.activate`; stopping sharing or
-closing the connection revokes the selection. Accessibility permission is
+deliberately closing the connection revokes the selection. Accessibility permission is
 required for activation and input.
 
 The final per-point WindowServer hit check and the focused-window keyboard

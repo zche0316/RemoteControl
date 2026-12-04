@@ -378,6 +378,14 @@ class WindowPresentation:
         await on_main(apply)
         return reason
 
+    async def restore_paused(self):
+        def apply():
+            if frame.owner is not None and frame.owner is not self:
+                return "window_in_use"
+            frame.owner = self
+            return "paused_by_sharer"
+        return await on_main(apply)
+
     async def close(self):
         def apply():
             if self.timer is not None:

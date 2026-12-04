@@ -18,6 +18,7 @@ from agent.macos import keyboard, mouse
 from agent.macos.shared_window import WindowPresentation
 from agent.macos.window_picker import select_window
 from agent import connection_status
+from agent.window_grants import WindowGrants, control_context
 from agent.protocol import (
     KeyDown,
     KeyReleaseAll,
@@ -41,6 +42,7 @@ logger = logging.getLogger(__name__)
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8765
 _MOVE_HZ = 90.0
+_window_grants = WindowGrants()
 
 _PAUSE_MESSAGES = {
     "preparing_window": "Restoring the confirmed window. Control will resume automatically.",
@@ -156,7 +158,7 @@ _move_pump = MovePump()
 
 
 def screen_info_response() -> dict[str, Any]:
-    return ok_response("screen.info", windowConfirmation=True, continuousWindowControl=True, **mouse.main_display_bounds())
+    return ok_response("screen.info", windowConfirmation=True, continuousWindowControl=True, windowResume=True, **mouse.main_display_bounds())
 
 
 def _pause_active_input() -> None:
@@ -250,6 +252,8 @@ async def handle_client(websocket: ServerConnection) -> None:
     presentation = WindowPresentation(continuous=True)
     foreground_control = False
     bound_surface = None
+    context = None
+    grant_token = None
 
     async def publish_move_pause(reason: str) -> None:
         keyboard.release_all()
@@ -277,11 +281,67 @@ async def handle_client(websocket: ServerConnection) -> None:
             try:
                 msg_type = data.get("type") if isinstance(data, dict) else None
                 if msg_type == "session.identify":
+                    next_context = control_context(data)
+                    if context != next_context and grant_token is not None:
+                        _window_grants.revoke(grant_token)
+                        grant_token = None
+                        _pause_active_input()
+                        await presentation.close()
+                        presentation = WindowPresentation(continuous=True)
+                        bound_surface = matched_surface = None
+                        foreground_control = False
+                    context = next_context
                     connection_status.update(websocket, meeting=data.get("meeting"),
                                              browser=data.get("browser"), tab=data.get("tab"))
                     await websocket.send(json.dumps(ok_response("session.identify")))
                     continue
+                if msg_type == "surface.resume":
+                    entry = None
+                    for _ in range(25):
+                        state, entry = _window_grants.claim(data.get("resumeToken"), context, websocket)
+                        if state != "busy":
+                            break
+                        await asyncio.sleep(.2)
+                    if entry is None:
+                        await websocket.send(json.dumps(_pause_response("window_selection_required", "surface.resume")))
+                        continue
+                    grant_token = data.get("resumeToken")
+                    from agent.macos.shared_window import target_info
+                    target = target_info(entry["surface"]["id"], include_hidden=True)
+                    if (target is None or int(target.get("kCGWindowOwnerPID") or 0) != entry["pid"]
+                            or websocket.state.name != "OPEN"):
+                        _window_grants.revoke(grant_token)
+                        grant_token = None
+                        await websocket.send(json.dumps(_pause_response("window_selection_required", "surface.resume")))
+                        continue
+                    presentation = entry["presentation"]
+                    bound_surface = entry["surface"]
+                    foreground_control = True
+                    # close() released ownership but retained the exact AX window.
+                    # Manual pause survives reconnection without activating anything.
+                    if presentation.paused_reason == "paused_by_sharer":
+                        reason = await presentation.restore_paused()
+                    else:
+                        reason = await presentation.activate(bound_surface["id"])
+                    current = mouse.match_captured_surface("window", 0, 0, bound_surface["id"])
+                    if current is None:
+                        await presentation.close()
+                        bound_surface = matched_surface = None
+                        foreground_control = False
+                        _window_grants.revoke(grant_token)
+                        grant_token = None
+                        await websocket.send(json.dumps(_pause_response("window_selection_required", "surface.resume")))
+                        continue
+                    matched_surface = current
+                    response = ok_response("surface.resume", **current, guardedInput=True,
+                        foregroundControl=True, controlAllowed=reason == "ready",
+                        pauseReason=None if reason == "ready" else reason, resumeToken=grant_token)
+                    logger.info("confirmed window resumed id=%s state=%s", current["id"], reason)
+                    await websocket.send(json.dumps(response))
+                    continue
                 if msg_type == "surface.select":
+                    _window_grants.revoke(grant_token)
+                    grant_token = None
                     # Only this local dialog may choose a target for the new flow.
                     _pause_active_input()
                     if foreground_control:
@@ -305,7 +365,8 @@ async def handle_client(websocket: ServerConnection) -> None:
                     matched_surface = selected if reason == "ready" else None
                     last_window_point = (0.5, 0.5)
                     check_keyboard_focus = False
-                    response = ok_response("surface.select", **selected, guardedInput=True,
+                    grant_token = _window_grants.issue(context, websocket, presentation, selected)
+                    response = ok_response("surface.select", **selected, resumeToken=grant_token, guardedInput=True,
                         foregroundControl=True, controlAllowed=reason == "ready",
                         pauseReason=None if reason == "ready" else reason)
                     connection_status.update(websocket, window=connection_status.surface_label(selected),
@@ -457,12 +518,16 @@ async def handle_client(websocket: ServerConnection) -> None:
                 await websocket.send(json.dumps(response))
     except ConnectionClosed:
         logger.info("client connection closed: %s", peer)
+    except asyncio.CancelledError:
+        logger.warning("client handler cancelled: %s code=%s", peer, getattr(websocket, "close_code", None))
+        raise
     finally:
         if foreground_control:
             try:
                 await presentation.close()
             except Exception:
                 logger.exception("could not clear shared-window frame")
+        _window_grants.detach(grant_token, websocket, getattr(websocket, "close_code", None))
         connection_status.remove(websocket)
         _move_pump.clear_blocked_handler(publish_move_pause)
         _move_pump.release_held()
