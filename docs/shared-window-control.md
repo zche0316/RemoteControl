@@ -77,3 +77,18 @@ the previously active application on exit. This does not replace a two-person
 browser session test. The original `manual_shared_window_smoke.py` also retains
 the strict legacy-mode checks; `--existing-window` inspects the frontmost real
 app without clicking, typing, moving, resizing, minimizing, or closing it.
+
+## Input latency
+
+The WebSocket reader runs independently from input execution. Consecutive mouse
+moves keep the latest position; consecutive wheel events for the same target
+combine within a 150 ms window. Continuous updates older than 150 ms are dropped,
+and matching refreshes coalesce only when identical. Click and key boundaries
+are preserved. The intake queue is limited to 128 entries; discrete input uses
+backpressure rather than silently losing key/button releases. A failed transport
+discards its pending input. Native hit and focus checks remain mandatory.
+
+Every five seconds of processed input, and on disconnect, `input timing` reports
+processed, merged and dropped counts, queue depth, peak depth, maximum queue wait
+and processing duration. It records no coordinates, keystrokes or credentials.
+These timings start at Agent receipt and do not measure browser/WebRTC delay.

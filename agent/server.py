@@ -19,6 +19,7 @@ from agent.macos.shared_window import WindowPresentation
 from agent.macos.window_picker import select_window
 from agent import connection_status
 from agent.window_grants import WindowGrants, control_context
+from agent.input_stream import InputStream
 from agent.protocol import (
     KeyDown,
     KeyReleaseAll,
@@ -269,9 +270,10 @@ async def handle_client(websocket: ServerConnection) -> None:
         await websocket.send(json.dumps(_pause_response(reason, "mouse.move")))
 
     _move_pump.set_blocked_handler(publish_move_pause)
+    input_stream = InputStream(websocket)
     try:
         await websocket.send(json.dumps(screen_info_response()))
-        async for raw in websocket:
+        async for raw in input_stream:
             try:
                 data = json.loads(raw)
             except json.JSONDecodeError:
@@ -522,6 +524,7 @@ async def handle_client(websocket: ServerConnection) -> None:
         logger.warning("client handler cancelled: %s code=%s", peer, getattr(websocket, "close_code", None))
         raise
     finally:
+        await input_stream.close()
         if foreground_control:
             try:
                 await presentation.close()

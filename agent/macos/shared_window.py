@@ -309,10 +309,15 @@ class WindowPresentation:
     async def focus_for_input(self):
         if not self.continuous:
             return await self.refresh()
-        reason = await self.refresh()
+        def inspect():
+            reason = self._refresh()
+            return reason, self._refresh(latch=False) if reason == "ready" else reason
+
+        # Keep authorization and focus checks in one Cocoa dispatch instead of
+        # queuing two main-thread round trips for every input event.
+        reason, focused = await on_main(inspect)
         if reason != "ready":
             return reason
-        focused = await on_main(lambda: self._refresh(latch=False))
         if focused == "ready":
             return "ready"
         # Reuse the verified AX window; never activate another candidate by size.
