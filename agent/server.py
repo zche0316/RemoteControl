@@ -611,9 +611,9 @@ def main(argv: list[str] | None = None) -> None:
     )
     try:
         worker.start()
-        from agent.macos.statusbar import run_status_app
+        from agent.macos.floating import run_floating_app
 
-        run_status_app(listen=listen)
+        run_floating_app(listen=listen)
     except KeyboardInterrupt:
         logger.info("shutting down")
     except Exception:
