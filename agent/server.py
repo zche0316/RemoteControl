@@ -8,6 +8,7 @@ import json
 import logging
 import sys
 import threading
+import time
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
@@ -274,6 +275,8 @@ async def handle_client(websocket: ServerConnection) -> None:
     try:
         await websocket.send(json.dumps(screen_info_response()))
         async for raw in input_stream:
+            started = time.monotonic()
+            guard_ms = 0.
             try:
                 data = json.loads(raw)
             except json.JSONDecodeError:
@@ -421,8 +424,12 @@ async def handle_client(websocket: ServerConnection) -> None:
                         last_window_point = requested_point
                         # WindowServer queries can stall under desktop load.
                         # Keep intake responsive while this read-only guard runs.
+                        guard_start = time.monotonic()
                         reason, bounds = await asyncio.to_thread(
                             mouse.window_control_state, matched_surface["id"], *requested_point)
+                        guard_ms = (time.monotonic() - guard_start) * 1000
+                        if guard_ms >= 30:
+                            logger.info("slow window guard type=%s guard_ms=%.1f", msg_type, guard_ms)
                         if getattr(getattr(websocket, "state", None), "name", "OPEN") != "OPEN":
                             break
                         if input_stream.current_stale:
@@ -464,8 +471,14 @@ async def handle_client(websocket: ServerConnection) -> None:
                     response = await asyncio.to_thread(dispatch, command, window_id=window_id,
                         match_point=last_window_point, check_keyboard_focus=check_keyboard_focus)
                 else:
+                    dispatch_start = time.monotonic()
                     response = dispatch(command, window_id=window_id, match_point=last_window_point,
                                         check_keyboard_focus=check_keyboard_focus)
+                    if isinstance(command, MouseClick):
+                        logger.info("click timing queue_ms=%.1f pre_dispatch_ms=%.1f guard_ms=%.1f injection_ms=%.1f",
+                                    (started - input_stream.current_received) * 1000,
+                                    (dispatch_start - started) * 1000, guard_ms,
+                                    (time.monotonic() - dispatch_start) * 1000)
                 if isinstance(command, SurfaceMatch):
                     if data.get("foregroundControl") is True and command.surface == "window":
                         if response.get("ok") and response.get("kind") == "window":
