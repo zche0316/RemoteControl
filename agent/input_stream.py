@@ -38,6 +38,15 @@ class InputStream:
                 kind = data.get('type') if isinstance(data, dict) else None
                 now = time.monotonic()
                 async with self.changed:
+                    # Only a different destination makes the previous hover obsolete.
+                    # Preserve same-point hover checks and their blocked-input replies.
+                    if kind == 'mouse.click' and self.queue and self.queue[-1][2] == 'mouse.move':
+                        hover = self.queue[-1][3]
+                        if (hover.get('surfaceId') == data.get('surfaceId')
+                                and all(k in data and k in hover for k in ('nx', 'ny'))
+                                and (hover['nx'], hover['ny']) != (data['nx'], data['ny'])):
+                            self.queue.pop()
+                            self.dropped += 1
                     if (self.queue and kind in CONTINUOUS and self.queue[-1][2] == kind
                             and self.queue[-1][3].get('surfaceId') == data.get('surfaceId')
                             and (kind != 'surface.match' or self.queue[-1][3] == data)):

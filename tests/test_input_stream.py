@@ -79,3 +79,11 @@ class InputStreamTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result, [])
         finally:
             await stream.close()
+
+    async def test_click_supersedes_only_adjacent_motion_on_its_surface(self):
+        move = dict(type='mouse.move', surfaceId=7, nx=.1, ny=.2)
+        click = dict(type='mouse.click', surfaceId=7, nx=.6, ny=.8)
+        other = dict(move, surfaceId=8)
+        key = dict(type='key.down')
+        result, _ = await self.collect([move, click, other, click, move, key, click])
+        self.assertEqual(result, [click, other, click, move, key, click])
