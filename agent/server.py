@@ -16,6 +16,7 @@ from websockets.asyncio.server import ServerConnection, serve
 from websockets.exceptions import ConnectionClosed
 
 from agent.macos import keyboard, mouse
+from agent.macos.cursor import CursorReporter
 from agent.macos.shared_window import WindowPresentation
 from agent.macos.window_picker import select_window
 from agent import connection_status
@@ -258,6 +259,7 @@ async def handle_client(websocket: ServerConnection) -> None:
     grant_token = None
 
     async def publish_move_pause(reason: str) -> None:
+        cursor.reset()
         keyboard.release_all()
         if foreground_control and presentation.continuous is True:
             # A hover cannot permanently stop the controller before its click.
@@ -271,6 +273,8 @@ async def handle_client(websocket: ServerConnection) -> None:
         await websocket.send(json.dumps(_pause_response(reason, "mouse.move")))
 
     _move_pump.set_blocked_handler(publish_move_pause)
+    cursor = CursorReporter(websocket)
+    control_id = None
     input_stream = InputStream(websocket)
     try:
         await websocket.send(json.dumps(screen_info_response()))
@@ -285,7 +289,12 @@ async def handle_client(websocket: ServerConnection) -> None:
 
             try:
                 msg_type = data.get("type") if isinstance(data, dict) else None
+                if msg_type in {"session.identify", "surface.select", "surface.resume", "surface.pause", "surface.activate"}:
+                    cursor.reset()
                 if msg_type == "session.identify":
+                    control_id = data.get("controlId")
+                    if not isinstance(control_id, str) or len(control_id) > 256:
+                        control_id = None
                     next_context = control_context(data)
                     if context != next_context and grant_token is not None:
                         _window_grants.revoke(grant_token)
@@ -474,6 +483,8 @@ async def handle_client(websocket: ServerConnection) -> None:
                     dispatch_start = time.monotonic()
                     response = dispatch(command, window_id=window_id, match_point=last_window_point,
                                         check_keyboard_focus=check_keyboard_focus)
+                    if isinstance(command, (MouseMove, MouseDown, MouseUp, MouseClick, MouseScroll)):
+                        cursor.after_input(matched_surface, control_id)
                     if isinstance(command, MouseClick):
                         logger.info("click timing queue_ms=%.1f pre_dispatch_ms=%.1f guard_ms=%.1f injection_ms=%.1f",
                                     (started - input_stream.current_received) * 1000,
@@ -537,6 +548,8 @@ async def handle_client(websocket: ServerConnection) -> None:
                 )
 
             if response is not None:
+                if response.get("controlAllowed") is False or not response.get("ok"):
+                    cursor.reset()
                 if msg_type == "surface.match":
                     connection_status.update(websocket,
                         window=connection_status.surface_label(response),
@@ -550,6 +563,7 @@ async def handle_client(websocket: ServerConnection) -> None:
         logger.warning("client handler cancelled: %s code=%s", peer, getattr(websocket, "close_code", None))
         raise
     finally:
+        cursor.reset()
         await input_stream.close()
         if foreground_control:
             try:
